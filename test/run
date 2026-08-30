@@ -1,0 +1,143 @@
+#!/bin/sh
+# test/run — build fixture repositories covering each case sweep detects,
+# run sweep against them, and assert the results. No network, no macOS.
+
+set -u
+SELF=$(cd "$(dirname "$0")" && pwd)
+SWEEP="$SELF/../bin/sweep"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/sweeptest.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT INT TERM
+FX="$WORK/home"; OUT="$WORK/out"
+PASS=0; FAIL=0
+
+ok()   { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
+bad()  { FAIL=$((FAIL+1)); printf '  FAIL %s\n     %s\n' "$1" "$2"; }
+
+GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+
+mk() { mkdir -p "$FX/$1"; git -C "$FX/$1" init -q -b main; }
+commit() { echo "$2" > "$FX/$1/file.txt"; git -C "$FX/$1" add -A; git -C "$FX/$1" commit -qm "$3"; }
+
+printf 'building fixtures ...\n'
+mkdir -p "$FX"
+
+# reachable "server"
+git init -q --bare "$FX/origin-clean.git"
+
+# clean: committed and pushed
+mk clean-repo;  commit clean-repo hi init
+git -C "$FX/clean-repo" remote add origin "$FX/origin-clean.git"
+git -C "$FX/clean-repo" push -q -u origin main
+
+# no remote at all
+mk orphan-repo; commit orphan-repo x "only copy"
+
+# remote configured but deleted server-side
+mk ghost-repo;  commit ghost-repo y init
+git -C "$FX/ghost-repo" remote add origin "$FX/deleted-on-server.git"
+
+# unpushed + stash + uncommitted + untracked + branch with no upstream
+git init -q --bare "$FX/origin-busy.git"
+mk busy-repo; commit busy-repo 1 init
+git -C "$FX/busy-repo" remote add origin "$FX/origin-busy.git"
+git -C "$FX/busy-repo" push -q -u origin main
+echo 2 >> "$FX/busy-repo/file.txt"; git -C "$FX/busy-repo" commit -qam "never pushed"
+echo 3 >> "$FX/busy-repo/file.txt"; git -C "$FX/busy-repo" stash -q
+echo 4 >> "$FX/busy-repo/file.txt"
+echo new > "$FX/busy-repo/untracked.md"
+git -C "$FX/busy-repo" branch experiment
+
+# gitignored secrets git cannot see; one inside node_modules must be ignored
+mk secret-repo
+printf '.env\n*.pem\n' > "$FX/secret-repo/.gitignore"
+echo 'API_KEY=xyz' > "$FX/secret-repo/.env"
+echo 'KEY'         > "$FX/secret-repo/server.pem"
+mkdir -p "$FX/secret-repo/node_modules/pkg"; echo junk > "$FX/secret-repo/node_modules/pkg/.env"
+commit secret-repo s init
+git -C "$FX/secret-repo" remote add origin "$FX/origin-clean.git"
+
+# path with spaces, nested deeper than any sane depth cap
+DEEP="Team Projects Dropbox/a/b/c/d/e/f/deep repo"
+mk "$DEEP"; commit "$DEEP" d deep
+
+# no commits at all
+mk empty-repo
+
+# must be pruned
+mkdir -p "$FX/proj/node_modules/dep";  git -C "$FX/proj/node_modules/dep" init -q -b main
+mkdir -p "$FX/Library/Caches/thing";   git -C "$FX/Library/Caches/thing"  init -q -b main
+
+BEFORE=$(git -C "$FX/busy-repo" status --porcelain)
+
+printf 'running sweep ...\n'
+sh "$SWEEP" --root "$FX" --out "$OUT" >/dev/null 2>&1
+REPORT="$OUT/sweep-report.txt"
+[ -f "$REPORT" ] || { echo "sweep produced no report"; exit 1; }
+
+printf '\nseverity\n'
+sev_of() {
+  s=$(grep -E "^\[[a-z]+\] .*/$1\$" "$REPORT" 2>/dev/null | sed 's/^\[\([a-z]*\)\].*/\1/' | head -1)
+  [ -n "$s" ] && { printf '%s' "$s"; return; }
+  grep -qE "^  .*/$1\$" "$REPORT" 2>/dev/null && printf 'clean' || printf 'ABSENT'
+}
+check_sev() {
+  got=$(sev_of "$1")
+  [ "$got" = "$2" ] && ok "$1 = $2" || bad "$1" "expected $2, got $got"
+}
+check_sev clean-repo  clean
+check_sev orphan-repo critical
+check_sev ghost-repo  critical
+check_sev busy-repo   critical
+check_sev secret-repo critical
+check_sev "deep repo" critical
+check_sev empty-repo  low
+
+printf '\nflags\n'
+flags_of() { grep -A1 -E "^\[[a-z]+\] .*/$1\$" "$REPORT" | grep 'flags:' | head -1; }
+check_flag() {
+  flags_of "$1" | grep -q -- "$2" && ok "$1 has $2" || bad "$1" "missing flag $2"
+}
+check_flag orphan-repo no-remote
+check_flag ghost-repo  remote-unreachable
+check_flag busy-repo   unpushed
+check_flag busy-repo   stashes
+check_flag busy-repo   uncommitted
+check_flag busy-repo   untracked
+check_flag busy-repo   no-upstream
+check_flag secret-repo at-risk-files
+
+printf '\ndiscovery\n'
+grep -q 'deep repo' "$REPORT" \
+  && ok "finds repos with spaces, past any depth cap" \
+  || bad "deep repo" "not found"
+grep -q 'node_modules' "$REPORT" \
+  && bad "prune" "node_modules repo leaked into report" \
+  || ok "prunes node_modules"
+grep -q '/Library/' "$REPORT" \
+  && bad "prune" "~/Library repo leaked into report" \
+  || ok "prunes ~/Library"
+grep -q 'node_modules/pkg/.env' "$REPORT" \
+  && bad "at-risk" "matched .env inside node_modules" \
+  || ok "ignores .env inside node_modules"
+
+printf '\nsafety\n'
+[ "$(git -C "$FX/busy-repo" status --porcelain)" = "$BEFORE" ] \
+  && ok "read-only: fixture working tree unchanged" \
+  || bad "read-only" "sweep modified a working tree"
+grep -q 'API_KEY=xyz' "$REPORT" "$OUT/sweep.json" 2>/dev/null \
+  && bad "read-only" "secret CONTENTS leaked into output" \
+  || ok "read-only: reports paths of at-risk files, never contents"
+
+printf '\nmachine-readable output\n'
+grep -q '"schema":1' "$OUT/sweep.json" && ok "sweep.json has schema version" \
+  || bad "json" "no schema version"
+# flags must match between the text report and the JSON (a trailing-newline bug
+# once dropped the last flag from the JSON only)
+for f in untracked no-upstream; do
+  grep -q "\"$f\"" "$OUT/sweep.json" && ok "json carries $f flag" \
+    || bad "json" "flag $f present in report but missing from json"
+done
+
+printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
