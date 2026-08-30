@@ -139,6 +139,75 @@ for f in untracked no-upstream; do
     || bad "json" "flag $f present in report but missing from json"
 done
 
+printf '\nremote classification\n'
+# An auth failure and a deleted repo are different facts. Conflating them made
+# 41 healthy repos look critical on a real machine, so pin the distinction.
+SSHDIR="$WORK/ssh"; mkdir -p "$SSHDIR"
+cat > "$SSHDIR/denied" <<'EOF'
+#!/bin/sh
+echo "git@github.com: Permission denied (publickey)." >&2
+exit 255
+EOF
+cat > "$SSHDIR/gone" <<'EOF'
+#!/bin/sh
+echo "ERROR: Repository not found." >&2
+exit 128
+EOF
+chmod +x "$SSHDIR/denied" "$SSHDIR/gone"
+
+# Push to a local bare first so remote-tracking refs exist and the repo is
+# genuinely clean — then point origin at an ssh host. That isolates the remote
+# classification from every other signal. The host must not be github.com:
+# some environments rewrite git@github.com: to https and the ssh stub would
+# never run.
+SSHFX="$WORK/sshfx"; mkdir -p "$SSHFX"
+git init -q --bare "$WORK/sshorigin.git"
+mkdir -p "$SSHFX/sshrepo"; git -C "$SSHFX/sshrepo" init -q -b main
+echo a > "$SSHFX/sshrepo/a.txt"; git -C "$SSHFX/sshrepo" add -A
+git -C "$SSHFX/sshrepo" commit -qm init
+git -C "$SSHFX/sshrepo" remote add origin "$WORK/sshorigin.git"
+git -C "$SSHFX/sshrepo" push -q -u origin main
+git -C "$SSHFX/sshrepo" remote set-url origin git@example.invalid:someone/thing.git
+
+GIT_SSH_COMMAND="$SSHDIR/denied" sh "$SWEEP" --root "$SSHFX" --out "$WORK/o-auth" >/dev/null 2>&1
+grep -q 'remote-unverified' "$WORK/o-auth/sweep-report.txt" 2>/dev/null \
+  && ok "auth failure reports remote-unverified" \
+  || bad "remote" "auth failure not classified as unverified"
+grep -q 'remote-unreachable' "$WORK/o-auth/sweep-report.txt" 2>/dev/null \
+  && bad "remote" "auth failure wrongly reported as unreachable" \
+  || ok "auth failure is NOT reported as unreachable"
+grep -qE '^\[(critical|high)\]' "$WORK/o-auth/sweep-report.txt" 2>/dev/null \
+  && bad "remote" "unverifiable remote escalated severity" \
+  || ok "unverifiable remote does not inflate severity"
+
+GIT_SSH_COMMAND="$SSHDIR/gone" sh "$SWEEP" --root "$SSHFX" --out "$WORK/o-gone" >/dev/null 2>&1
+grep -q 'remote-unreachable' "$WORK/o-gone/sweep-report.txt" 2>/dev/null \
+  && ok "deleted remote still reports remote-unreachable" \
+  || bad "remote" "deleted remote no longer detected"
+
+printf '\nat-risk noise\n'
+NFX="$WORK/noisefx"; mkdir -p "$NFX"
+mkdir -p "$NFX/app"; git -C "$NFX/app" init -q -b main
+mkdir -p "$NFX/app/venv/lib/python3.13/site-packages/certifi" \
+         "$NFX/app/venv/lib/python3.13/site-packages/google/auth" \
+         "$NFX/app/build/ios/grpc"
+echo CA   > "$NFX/app/venv/lib/python3.13/site-packages/certifi/cacert.pem"
+echo code > "$NFX/app/venv/lib/python3.13/site-packages/google/auth/credentials.py"
+echo CA   > "$NFX/app/build/ios/grpc/roots.pem"
+echo tmpl > "$NFX/app/.env.example"
+echo REAL > "$NFX/app/.env"
+printf '.env\nvenv/\nbuild/\n' > "$NFX/app/.gitignore"
+git -C "$NFX/app" add -A; git -C "$NFX/app" commit -qm init
+
+sh "$SWEEP" --root "$NFX" --out "$WORK/o-noise" --quick >/dev/null 2>&1
+NR="$WORK/o-noise/sweep-report.txt"
+grep -q '/\.env$' "$NR" && ok "still finds a real .env" || bad "at-risk" "missed a real .env"
+for junk in cacert.pem credentials.py roots.pem .env.example; do
+  grep -q "$junk" "$NR" \
+    && bad "at-risk" "vendor/build noise reported: $junk" \
+    || ok "ignores $junk"
+done
+
 printf '\ndurability\n'
 # An interrupted run must leave usable partial work, not an empty directory.
 OUT2="$WORK/out2"

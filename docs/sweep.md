@@ -44,10 +44,24 @@ up on GitHub.
 | commits on any branch not on any remote | `git log --branches --not --remotes` |
 | local branches with no upstream | whole lines of work with nowhere to go |
 | **remote actually resolves** | a remote deleted server-side looks healthy locally |
+| auth vs. gone | a remote you cannot authenticate to is `remote-unverified`, not a loss |
 | **gitignored files matching a risk list** | `.env`, `*.pem`, `credentials*` — invisible to every other check, and the reason a restored project won't run |
 | files over 95 MB | GitHub rejects blobs over 100 MB; the repo may be unpushable |
 
 The last three are the reason this exists rather than a `git status` loop.
+
+## Load your ssh keys first
+
+`sweep` reports a remote it cannot reach, but an authentication failure says
+nothing about whether the repo still exists. The two are scored very
+differently — `remote-unreachable` is critical, `remote-unverified` is barely
+worth noting — so an unloaded ssh agent turns healthy repos into false alarms
+rather than silently hiding real ones. `sweep` warns before it starts if you
+have `git@` remotes and no keys loaded.
+
+```sh
+ssh-add --apple-use-keychain ~/.ssh/id_ed25519
+```
 
 ## Scoring
 
@@ -56,9 +70,10 @@ worst-first. Read top-down and stop when it goes quiet.
 
 | Severity | Meaning |
 |---|---|
-| `critical` | no remote, unreachable remote, unpushed commits, or stashes |
+| `critical` | no remote, a remote confirmed gone, unpushed commits, or stashes |
 | `high` | uncommitted changes, at-risk files |
 | `medium` | untracked files, branches with no upstream, oversized files |
+| `low` | a remote that could not be verified, empty repos |
 | `low` / `clean` | nothing that would be lost |
 
 ## Discovery

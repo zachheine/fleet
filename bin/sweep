@@ -27,15 +27,25 @@ EXTRA_PRUNE=""
 # Dirs pruned everywhere. Deliberately does NOT include Dropbox: people do keep
 # repos there, and missing one is worse than a slow scan. Use --exclude to skip.
 PRUNE_NAMES="node_modules .Trash .cache .npm .bundle .cocoapods Pods .venv venv \
-__pycache__ DerivedData .gradle .terraform vendor"
+__pycache__ DerivedData .gradle .terraform vendor .pub-cache site-packages \
+marketplaces worktrees"
 
 # Paths pruned only at the top level of --root.
 PRUNE_PATHS="Library Applications OrbStack .orbstack Parallels .homebrew .nvm \
 .rbenv .pyenv .rustup .cargo go/pkg .Trash"
 
 # Files that vanish with the disk because git cannot see them.
-RISK_PATTERNS=".env .env.* *.pem *.p12 *.keystore *.mobileprovision \
-credentials credentials.* secrets secrets.* .netrc .npmrc *.sqlite *.sqlite3"
+RISK_PATTERNS=".env .env.* *.pem *.p12 *.pfx *.keystore *.jks *.mobileprovision \
+credentials.json credentials.yml credentials.yaml secrets.json secrets.yml \
+.netrc .npmrc id_rsa id_ed25519 id_ecdsa *.ppk *.sqlite *.sqlite3"
+
+# Vendored, built, or cached trees. Nothing in them is your secret, and they
+# produce enough noise to bury the real hits.
+RISK_PRUNE="node_modules .git Pods .venv venv site-packages build DerivedData \
+.pub-cache vendor dist .next .tox .gradle .terraform Carthage"
+
+# Names that match a risk pattern but are shipped by a dependency, not yours.
+RISK_BENIGN="cacert\.pem$|roots\.pem$|/credentials\.(py|h)$|\.(example|sample|template)$|\.pyc$"
 
 LARGE_MB=95   # GitHub rejects blobs over 100MB
 
@@ -67,7 +77,9 @@ trap 'printf "\nsweep: interrupted — partial results kept\nsweep: resume with:
 
 # Never let git block on a credential or host-key prompt.
 GIT_TERMINAL_PROMPT=0; export GIT_TERMINAL_PROMPT
-GIT_SSH_COMMAND="ssh -oBatchMode=yes -oConnectTimeout=8 -oStrictHostKeyChecking=accept-new"
+# Only set if the caller has not: their ssh config may be doing something we
+# should not override.
+: "${GIT_SSH_COMMAND:=ssh -oBatchMode=yes -oConnectTimeout=8 -oStrictHostKeyChecking=accept-new}"
 export GIT_SSH_COMMAND
 
 # ---------- json helpers ----------
@@ -122,6 +134,13 @@ if [ "$DO_NETWORK" -eq 1 ] && [ "$NREPOS" -gt 0 ]; then
     git -C "$r" remote -v 2>/dev/null | awk '$3=="(fetch)"{print $2}'
   done < "$TMP/repos.txt" | sort -u > "$TMP/urls.txt"
 
+  if ! ssh-add -l >/dev/null 2>&1; then
+    if grep -q '^git@' "$TMP/urls.txt" 2>/dev/null; then
+      printf 'sweep: WARNING — no ssh keys are loaded, but you have git@ remotes.\n' >&2
+      printf 'sweep:   Every one of them will come back unverified, not checked.\n' >&2
+      printf 'sweep:   Fix first:  ssh-add --apple-use-keychain ~/.ssh/id_ed25519\n' >&2
+    fi
+  fi
   NURLS=$(count_lines "$TMP/urls.txt")
   printf 'sweep: checking %s remote URLs (up to %s at a time) ...\n' "$NURLS" "$JOBS" >&2
 
@@ -129,7 +148,15 @@ if [ "$DO_NETWORK" -eq 1 ] && [ "$NREPOS" -gt 0 ]; then
   while IFS= read -r url; do
     [ -z "$url" ] && continue
     (
-      if git ls-remote "$url" >/dev/null 2>&1; then echo ok; else echo fail; fi
+      err=$(git ls-remote "$url" 2>&1 >/dev/null)
+      if [ $? -eq 0 ]; then echo ok
+      # An auth failure says nothing about whether the repo exists. Reporting it
+      # as a dead remote is worse than useless: it buries the real losses.
+      elif printf '%s' "$err" | grep -qiE 'permission denied|publickey|authentication failed|could not read (username|password)|terminal prompts disabled|host key verification'; then
+        echo auth
+      elif printf '%s' "$err" | grep -qiE 'not found|does not exist|repository .* not found|access denied'; then
+        echo gone
+      else echo fail; fi
     ) > "$TMP/reach/$(url_key "$url")" &
     n=$((n + 1))
     if [ $((n % JOBS)) -eq 0 ]; then wait; fi
@@ -181,9 +208,10 @@ while IFS= read -r r; do
   # files git cannot see that you would miss
   : > "$d/at_risk"
   for pat in $RISK_PATTERNS; do
-    find "$r" \( -name node_modules -o -name .git -o -name Pods -o -name .venv \) -prune \
-      -o -type f -name "$pat" -print 2>/dev/null
-  done | sort -u | while IFS= read -r f; do
+    # shellcheck disable=SC2046
+    find "$r" \( $(for n in $RISK_PRUNE; do printf -- '-name %s -o ' "$n"; done) -false \) \
+      -prune -o -type f -name "$pat" -print 2>/dev/null
+  done | sort -u | grep -Ev "$RISK_BENIGN" | while IFS= read -r f; do
     git -C "$r" ls-files --error-unmatch "$f" >/dev/null 2>&1 || printf '%s\n' "$f"
   done > "$d/at_risk"
 
@@ -203,12 +231,16 @@ while IFS= read -r r; do
   if [ "$NREMOTES" -eq 0 ]; then
     [ "$HAS_COMMITS" -eq 1 ] && add 50 no-remote || add 5 empty-no-remote
   else
-    UNREACHABLE=0
+    GONE=0; AUTH=0
     while IFS= read -r line; do
       u=$(printf '%s' "$line" | cut -d' ' -f2)
-      [ "$(remote_state "$u")" = fail ] && UNREACHABLE=1
+      case "$(remote_state "$u")" in
+        gone|fail) GONE=1 ;;
+        auth)      AUTH=1 ;;
+      esac
     done < "$d/remotes_raw"
-    [ "$UNREACHABLE" -eq 1 ] && add 45 remote-unreachable
+    [ "$GONE" -eq 1 ] && add 45 remote-unreachable
+    [ "$AUTH" -eq 1 ] && add 5  remote-unverified
   fi
 
   [ -s "$d/unpushed" ]     && add 40 unpushed
