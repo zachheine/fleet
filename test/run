@@ -139,5 +139,35 @@ for f in untracked no-upstream; do
     || bad "json" "flag $f present in report but missing from json"
 done
 
+printf '\ndurability\n'
+# An interrupted run must leave usable partial work, not an empty directory.
+OUT2="$WORK/out2"
+sh "$SWEEP" --root "$FX" --out "$OUT2" >/dev/null 2>&1 &
+SPID=$!
+# let it get past discovery into the inspection loop, then kill it like a
+# closed terminal would
+sleep 2; kill -TERM $SPID 2>/dev/null; wait $SPID 2>/dev/null
+
+[ -d "$OUT2/.work/repos" ] \
+  && ok "interrupted run keeps partial work" \
+  || bad "durability" "no .work left after interrupt"
+
+sh "$SWEEP" --root "$FX" --out "$OUT2" --resume >/dev/null 2>&1
+[ -s "$OUT2/sweep-report.txt" ] \
+  && ok "--resume completes an interrupted run" \
+  || bad "durability" "--resume produced no report"
+
+R2=$(grep -cE '^\[[a-z]+\] ' "$OUT2/sweep-report.txt" 2>/dev/null || echo 0)
+R1=$(grep -cE '^\[[a-z]+\] ' "$REPORT" 2>/dev/null || echo 0)
+[ "$R2" = "$R1" ] \
+  && ok "resumed run reports the same repos as a clean run ($R1)" \
+  || bad "durability" "resumed run has $R2 repos, clean run had $R1"
+
+# no duplicate rows when resume re-walks repos it already finished
+DUPES=$(grep -E '^\[[a-z]+\] ' "$OUT2/sweep-report.txt" | sort | uniq -d | wc -l | tr -d ' ')
+[ "$DUPES" = 0 ] \
+  && ok "resume does not duplicate finished repos" \
+  || bad "durability" "$DUPES duplicated repos after resume"
+
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
