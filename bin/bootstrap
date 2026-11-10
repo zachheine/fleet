@@ -1,0 +1,128 @@
+#!/bin/sh
+# bootstrap — take a fresh Mac to "fleet is installed and pointed at a data repo".
+#
+# Idempotent: every step checks first, so re-running is safe. It never stores
+# credentials. If GitHub is not signed in it stops and tells you to run
+# `gh auth login` yourself — fleet verifies access, it does not grant it.
+#
+#   curl -fsSL https://raw.githubusercontent.com/zachheine/fleet/main/bin/bootstrap -o /tmp/bootstrap
+#   sh /tmp/bootstrap --data-repo zachheine/fleet-machines
+#
+# Usage: bootstrap --data-repo OWNER/NAME [--apply] [--yes]
+#   --data-repo R   the private data repo to clone into $FLEET_DATA  (required)
+#   --apply         after cloning, run `apply` for this Mac (must be registered)
+#   --yes           do not ask before installing
+
+set -u
+FLEET_HOME="${FLEET_HOME:-$HOME/.fleet}"
+TOOL_REPO="https://github.com/zachheine/fleet.git"
+DATA_REPO=""; APPLY=0; YES=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --data-repo) DATA_REPO="$2"; shift 2 ;;
+    --apply)     APPLY=1; shift ;;
+    --yes)       YES=1; shift ;;
+    -h|--help)   awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;;
+    *) echo "bootstrap: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$DATA_REPO" ] || { echo "bootstrap: --data-repo OWNER/NAME is required" >&2; exit 2; }
+case "$DATA_REPO" in */*) ;; *) echo "bootstrap: --data-repo must look like OWNER/NAME" >&2; exit 2 ;; esac
+
+say()  { printf '\n==> %s\n' "$*"; }
+die()  { printf 'bootstrap: %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname)" = Darwin ] || die "this is for macOS"
+
+# 1. Xcode Command Line Tools (gives git, python3, and what Homebrew needs)
+say "Xcode Command Line Tools"
+if xcode-select -p >/dev/null 2>&1; then
+  echo "present"
+else
+  echo "requesting install — approve the dialog that appears"
+  xcode-select --install >/dev/null 2>&1 || true
+  while ! xcode-select -p >/dev/null 2>&1; do sleep 5; done
+  echo "installed"
+fi
+
+# 2. Fetch the tool itself unless we are already running from a checkout.
+SELF_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+if [ -f "$SELF_DIR/../lib/common.sh" ]; then
+  TOOL="$(cd "$SELF_DIR/.." && pwd)"
+else
+  say "fleet tool -> $FLEET_HOME/tool"
+  TOOL="$FLEET_HOME/tool"
+  if [ -d "$TOOL/.git" ]; then git -C "$TOOL" pull --ff-only -q || die "cannot update $TOOL"
+  else mkdir -p "$FLEET_HOME" && git clone -q "$TOOL_REPO" "$TOOL" || die "cannot clone $TOOL_REPO"; fi
+  # Re-run from the checkout so everything after this uses the real, versioned script.
+  exec sh "$TOOL/bin/bootstrap" "$@"
+fi
+FLEET_DATA="${FLEET_DATA:-$FLEET_HOME/data}"
+
+# 3. Homebrew
+say "Homebrew"
+brew_env() {
+  for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    [ -x "$b" ] && { eval "$("$b" shellenv)"; return 0; }
+  done; return 1
+}
+if brew_env; then echo "present"
+else
+  echo "installing with the official installer (it will ask for your password)"
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" \
+    || die "Homebrew install failed"
+  brew_env || die "Homebrew installed but not found on expected paths"
+fi
+
+# 4. GitHub CLI — only used to clone the private data repo
+say "GitHub CLI"
+command -v gh >/dev/null 2>&1 || brew install gh || die "could not install gh"
+if ! gh auth status >/dev/null 2>&1; then
+  cat >&2 <<MSG
+
+bootstrap: GitHub is not signed in on this Mac, and the data repo is private.
+           Sign in yourself, then re-run this same command:
+
+               gh auth login
+
+MSG
+  exit 1
+fi
+echo "signed in"
+
+# 5. Data repo
+say "data repo $DATA_REPO -> $FLEET_DATA"
+if [ -d "$FLEET_DATA/.git" ]; then
+  git -C "$FLEET_DATA" pull --ff-only -q || die "cannot fast-forward $FLEET_DATA (local changes?)"
+  echo "updated"
+else
+  mkdir -p "$(dirname "$FLEET_DATA")"
+  gh repo clone "$DATA_REPO" "$FLEET_DATA" -- -q || die "cannot clone $DATA_REPO"
+  echo "cloned"
+fi
+
+# 6. Is this Mac known?
+. "$TOOL/lib/common.sh"
+say "this Mac"
+UUID=$(hw_uuid)
+if MDIR=$(find_machine_dir "$FLEET_DATA" "$UUID"); then
+  echo "registered as $(basename "$MDIR"), profile: $(toml_get "$MDIR/machine.toml" profile)"
+  REGISTERED=1
+else
+  REGISTERED=0
+  echo "not registered yet. Adopt it with:"
+  echo "    $TOOL/bin/register NAME --profile PROFILE"
+fi
+
+# 7. Apply
+if [ "$APPLY" -eq 1 ]; then
+  [ "$REGISTERED" -eq 1 ] || die "--apply needs this Mac registered first"
+  say "apply"
+  if [ "$YES" -eq 1 ]; then "$TOOL/bin/apply" --yes; else "$TOOL/bin/apply"; fi
+fi
+
+say "done"
+echo "tool:  $TOOL"
+echo "data:  $FLEET_DATA"
+echo "next:  $TOOL/bin/dashboard      # status GUI"

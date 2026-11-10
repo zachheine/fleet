@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""dashboard — a local status page for one machine or the whole fleet.
+
+Reads the data repo: every machines/<name>/machine.toml + inventory.json. This
+Mac is also scanned live, so its card is current while the others show the
+time of their last committed scan. Binds to 127.0.0.1 only. It can change
+exactly two things, both on this Mac: startup items (via the fixed action set
+in bin/startup) and `git pull --ff-only` in the data repo. It never runs
+arbitrary commands.
+
+Usage: bin/dashboard [--data DIR] [--port 8787] [--no-open]
+"""
+import argparse, datetime, hmac, http.server, importlib.machinery, importlib.util, json, os, re, secrets, subprocess, sys, threading, time, webbrowser
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+HOME = os.path.expanduser("~")
+STALE_DAYS = 14
+
+
+def load_startup():
+    """bin/startup as a module: the fixed set of actions the GUI may trigger."""
+    path = os.path.join(HERE, "startup")
+    loader = importlib.machinery.SourceFileLoader("fleet_startup", path)
+    spec = importlib.util.spec_from_loader("fleet_startup", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def toml_str(path, key):
+    try:
+        for l in open(path):
+            m = re.match(r'\s*%s\s*=\s*"([^"]*)"' % re.escape(key), l)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def plan_names(data, machine):
+    """Names a machine's resolved plan asks for, via bin/plan. None if unresolvable."""
+    p = subprocess.run([os.path.join(HERE, "plan"), "--data", data, "--machine", machine],
+                        capture_output=True, text=True)
+    if p.returncode != 0:
+        return None, p.stderr.strip().splitlines()[-1] if p.stderr.strip() else "plan failed"
+    names = {"brew": set(), "cask": set()}
+    denied = set()
+    for l in p.stdout.splitlines():
+        m = re.match(r'\s*(brew|cask)\s+"([^"]+)"', l)
+        if m:
+            names[m.group(1)].add(m.group(2))
+        m = re.match(r'#\s*denied:\s*(brew|cask)\s+"([^"]+)"', l)
+        if m:
+            denied.add(m.group(2))
+    return {"brew": names["brew"], "cask": names["cask"], "denied": denied}, None
+
+
+def deny_list(data):
+    out = set()
+    try:
+        for l in open(os.path.join(data, "deny.txt")):
+            l = re.sub(r"#.*", "", l).strip()
+            if l:
+                out.add(l)
+    except OSError:
+        pass
+    return out
+
+
+def drift(data, name, inv, plan, deny):
+    """Compare what is installed to what the plan asks for. Intent vs observation."""
+    h = inv.get("homebrew", {})
+    leaves, casks = set(h.get("leaves", [])), set(h.get("casks", []))
+    installed = leaves | casks
+    if plan is None:
+        # No profile yet: nothing is promoted, so everything not denied is untriaged.
+        return {"resolved": False,
+                "missing": [],
+                "untriaged": sorted(installed - deny),
+                "denied_present": sorted(installed & deny)}
+    wanted = plan["brew"] | plan["cask"]
+    return {"resolved": True,
+            "missing": sorted(wanted - installed),
+            "untriaged": sorted(installed - wanted - deny - plan["denied"]),
+            "denied_present": sorted(installed & (deny | plan["denied"]))}
+
+
+def parse_ts(s):
+    try:
+        return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def git_last_scan(data, rel):
+    p = subprocess.run(["git", "-C", data, "log", "-1", "--format=%cI", "--", rel],
+                       capture_output=True, text=True)
+    return p.stdout.strip() or None
+
+
+class State:
+    def __init__(self, data):
+        self.data = data
+        self.local_uuid = None
+        self.local = None          # live scan of this Mac
+        self.local_at = 0
+        self.lock = threading.Lock()
+        # Required on every state-changing request; only the page we serve knows it.
+        self.token = secrets.token_urlsafe(24)
+
+    def local_scan(self, force=False):
+        with self.lock:
+            if force or not self.local or time.time() - self.local_at > 120:
+                p = subprocess.run([os.path.join(HERE, "scan")], capture_output=True, text=True)
+                try:
+                    self.local = json.loads(p.stdout)
+                    self.local_uuid = self.local["hardware"]["uuid"]
+                except (ValueError, KeyError):
+                    self.local = None
+                self.local_at = time.time()
+            return self.local
+
+    def fleet(self, refresh=False):
+        data = self.data
+        live = self.local_scan(force=refresh)
+        deny = deny_list(data)
+        mroot = os.path.join(data, "machines")
+        machines, seen_local = [], False
+        names = sorted(n for n in os.listdir(mroot) if os.path.isfile(os.path.join(mroot, n, "machine.toml"))) \
+            if os.path.isdir(mroot) else []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for n in names:
+            mt = os.path.join(mroot, n, "machine.toml")
+            uuid = toml_str(mt, "uuid")
+            inv = read_json(os.path.join(mroot, n, "inventory.json"))
+            is_local = bool(live and uuid and uuid == self.local_uuid)
+            seen_local |= is_local
+            source = "live" if is_local else ("committed scan" if inv else "none")
+            if is_local:
+                inv = live
+            scanned = parse_ts(inv.get("scanned_at")) if inv else None
+            age = (now - scanned).days if scanned else None
+            plan, plan_err = (None, None)
+            profile = toml_str(mt, "profile")
+            if profile:
+                plan, plan_err = plan_names(data, n)
+            m = {"name": n, "uuid": uuid, "profile": profile, "notes": toml_str(mt, "notes"),
+                 "is_this_mac": is_local, "source": source, "plan_error": plan_err,
+                 "scanned_at": inv.get("scanned_at") if inv else None, "age_days": age,
+                 "stale": (age is None) or (age > STALE_DAYS and not is_local)}
+            if inv:
+                hw = inv.get("hardware", {})
+                m["hardware"] = hw
+                m["drift"] = drift(data, n, inv, plan, deny)
+                m["inventory"] = {k: inv.get(k) for k in
+                                  ("homebrew", "mas", "apps", "tools", "version_managers",
+                                   "shell", "dotfiles_present", "launch_agents", "dock")}
+            machines.append(m)
+        unreg = None
+        if live and not seen_local:
+            unreg = {"uuid": self.local_uuid, "hardware": live.get("hardware"),
+                     "inventory": {k: live.get(k) for k in
+                                   ("homebrew", "mas", "apps", "tools", "version_managers",
+                                    "shell", "dotfiles_present", "launch_agents", "dock")},
+                     "drift": drift(data, "", live, None, deny)}
+        return {"data_repo": data.replace(HOME, "~"), "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "stale_days": STALE_DAYS, "machines": machines, "unregistered_this_mac": unreg}
+
+
+def make_handler(state, port):
+    page = os.path.join(ROOT, "lib", "dashboard.html")
+    allowed_hosts = {"127.0.0.1:%d" % port, "localhost:%d" % port}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype):
+            b = body if isinstance(body, bytes) else body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(b)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(b)
+
+        def _ok_host(self):
+            # Blocks DNS-rebinding: a hostile page cannot read this by pointing a name at 127.0.0.1.
+            return self.headers.get("Host", "") in allowed_hosts
+
+        def do_GET(self):
+            if not self._ok_host():
+                return self._send(403, "forbidden", "text/plain")
+            path = self.path.split("?")[0]
+            if path == "/":
+                html = open(page, "rb").read().replace(b"__TOKEN__", state.token.encode())
+                return self._send(200, html, "text/html; charset=utf-8")
+            if path == "/api/startup":
+                if sys.platform != "darwin":
+                    return self._send(200, json.dumps({"error": "macOS only"}), "application/json")
+                return self._send(200, json.dumps(load_startup().listing()), "application/json")
+            if path == "/api/fleet":
+                refresh = "refresh=1" in self.path
+                return self._send(200, json.dumps(state.fleet(refresh)), "application/json")
+            self._send(404, "not found", "text/plain")
+
+        def _ok_write(self):
+            """Host, same-origin, JSON content type, and the per-run token."""
+            origin = self.headers.get("Origin", "")
+            return (self._ok_host()
+                    and origin in {"http://" + h for h in allowed_hosts}
+                    and self.headers.get("Content-Type", "").split(";")[0].strip() == "application/json"
+                    and hmac.compare_digest(self.headers.get("X-Fleet-Token", ""), state.token))
+
+        def do_POST(self):
+            if not self._ok_write():
+                return self._send(403, "forbidden", "text/plain")
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            try:
+                body = json.loads(self.rfile.read(min(n, 4096)) or b"{}")
+            except ValueError:
+                return self._send(400, json.dumps({"ok": False, "output": "bad json"}), "application/json")
+            if self.path == "/api/pull":
+                p = subprocess.run(["git", "-C", state.data, "pull", "--ff-only"],
+                                   capture_output=True, text=True, timeout=60)
+                return self._send(200, json.dumps({"ok": p.returncode == 0,
+                                                   "output": (p.stdout + p.stderr).strip()}),
+                                  "application/json")
+            if self.path == "/api/startup/action":
+                # Acts on THIS Mac only; the action set and targets are validated in bin/startup.
+                try:
+                    r = load_startup().perform(str(body.get("action", "")), str(body.get("target", "")),
+                                               bool(body.get("dry_run")))
+                except ValueError as e:
+                    return self._send(400, json.dumps({"ok": False, "output": str(e), "commands": []}),
+                                      "application/json")
+                return self._send(200, json.dumps(r), "application/json")
+            self._send(404, "not found", "text/plain")
+
+    return H
+
+
+def main():
+    default_data = os.environ.get("FLEET_DATA",
+                                  os.path.join(os.environ.get("FLEET_HOME", HOME + "/.fleet"), "data"))
+    ap = argparse.ArgumentParser(description="Local status page for your fleet.")
+    ap.add_argument("--data", default=default_data)
+    ap.add_argument("--port", type=int, default=8787)
+    ap.add_argument("--no-open", action="store_true")
+    a = ap.parse_args()
+    if not os.path.isdir(a.data):
+        sys.exit("dashboard: no data repo at %s (run bin/bootstrap, or pass --data)" % a.data)
+    state = State(os.path.abspath(a.data))
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(state, a.port))
+    url = "http://127.0.0.1:%d/" % a.port
+    print("dashboard: %s   (ctrl-c to stop)" % url, file=sys.stderr)
+    if not a.no_open:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

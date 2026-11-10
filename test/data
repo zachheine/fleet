@@ -1,0 +1,108 @@
+#!/bin/sh
+# test/data — plan resolution, deny precedence, register, scan --write, dashboard API.
+# Uses a fixture data repo; never touches a real one. No network.
+
+set -u
+SELF=$(cd "$(dirname "$0")" && pwd)
+BIN="$SELF/../bin"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/fleetdata.XXXXXX") || exit 1
+trap 'kill $SRV 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
+SRV=""
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
+bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n     %s\n' "$1" "$2"; }
+has() { printf '%s' "$1" | grep -qF -- "$2"; }
+
+D="$WORK/data"
+mkdir -p "$D/roles/base" "$D/roles/dev" "$D/roles/media" "$D/profiles/laptop" "$D/machines/fx-laptop"
+echo 'schema = 1' > "$D/fleet.toml"
+printf 'brew "git"\ncask "dropbox"\n' > "$D/roles/base/Brewfile"
+printf 'brew "jq"\nbrew "git"\ncask "ghostty"\n' > "$D/roles/dev/Brewfile"
+printf 'cask "vlc"\ncask "dropbox"\n' > "$D/roles/media/Brewfile"
+printf 'roles = ["dev", "media"]  # order matters\n' > "$D/profiles/laptop/profile.toml"
+printf 'brew "ripgrep"\n' > "$D/profiles/laptop/Brewfile"
+printf 'uuid = "FIXTURE-UUID-0001"\nprofile = "laptop"\n' > "$D/machines/fx-laptop/machine.toml"
+printf 'brew "wget"\n' > "$D/machines/fx-laptop/Brewfile"
+printf '# comment\nvlc   # tried it, done\n' > "$D/deny.txt"
+
+printf 'plan\n'
+P=$("$BIN/plan" --data "$D" --machine fx-laptop 2>"$WORK/err")
+has "$P" 'brew "jq"'      && ok "includes role entries"            || bad "role" "$P"
+has "$P" 'brew "ripgrep"' && ok "includes profile additions"       || bad "profile" "$P"
+has "$P" 'brew "wget"'    && ok "includes machine overrides"       || bad "machine" "$P"
+[ "$(printf '%s\n' "$P" | grep -c '^brew "git"')" = 1 ] && ok "dedupes entries across layers" || bad "dedupe" "$P"
+printf '%s\n' "$P" | grep -q '^cask "vlc"' && bad "deny" "denied vlc was kept" || ok "deny.txt wins over a role"
+has "$P" '# denied: cask "vlc"' && ok "denied entries are shown, not silently dropped" || bad "deny-note" "$P"
+A=$(printf '%s\n' "$P" | grep -n 'layer: roles/dev' | cut -d: -f1)
+B=$(printf '%s\n' "$P" | grep -n 'layer: roles/media' | cut -d: -f1)
+C=$(printf '%s\n' "$P" | grep -n 'layer: profiles/laptop' | cut -d: -f1)
+E=$(printf '%s\n' "$P" | grep -n 'layer: machines/fx-laptop' | cut -d: -f1)
+{ [ "$A" -lt "$B" ] && [ "$B" -lt "$C" ] && [ "$C" -lt "$E" ]; } \
+  && ok "layers resolve role -> profile -> machine" || bad "order" "$A $B $C $E"
+"$BIN/plan" --data "$D" --machine nope >/dev/null 2>&1 && bad "unknown machine" "exit 0" || ok "unknown machine fails"
+printf 'roles = ["ghost"]\n' > "$D/profiles/laptop/profile.toml"
+"$BIN/plan" --data "$D" --machine fx-laptop >/dev/null 2>&1 && bad "missing role" "exit 0" || ok "profile naming a missing role fails loudly"
+printf 'roles = ["dev", "media"]\n' > "$D/profiles/laptop/profile.toml"
+
+printf '\nscan\n'
+S=$("$BIN/scan" 2>/dev/null)
+printf '%s' "$S" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["schema"]==1 and "hardware" in d and "apps" in d' \
+  && ok "emits valid inventory JSON" || bad "scan json" "invalid"
+for leak in "$(id -un)" "$(hostname)" "$(scutil --get ComputerName 2>/dev/null || echo __none__)"; do
+  [ -n "$leak" ] && ! printf '%s' "$S" | grep -qF -- "$leak" \
+    && ok "inventory carries no identity ($leak not present)" || bad "identity" "found '$leak'"
+done
+
+if [ "$(uname)" = Darwin ]; then
+  "$BIN/register" this-mac --data "$D" >/dev/null 2>&1 && ok "register adopts this Mac" || bad "register" "failed"
+  "$BIN/register" again --data "$D" >/dev/null 2>&1 && bad "register twice" "allowed" || ok "register refuses a second adoption"
+  "$BIN/scan" --write --data "$D" >/dev/null 2>&1 && [ -s "$D/machines/this-mac/inventory.json" ] \
+    && ok "scan --write lands in the registered machine dir" || bad "scan --write" "no file"
+else
+  printf '  skip register/scan --write (not macOS)\n'
+fi
+
+printf '\ndashboard\n'
+cat > "$D/machines/fx-laptop/inventory.json" <<'JSON'
+{"schema":1,"scanned_at":"2020-01-01T00:00:00Z","hardware":{"uuid":"FIXTURE-UUID-0001","chip":"Fixture","macos":"1"},
+ "homebrew":{"leaves":["git","jq","stray"],"casks":["vlc"],"taps":[]},"apps":[{"name":"X","source":"manual"}],"mas":[]}
+JSON
+PORT=$((20000 + $$ % 20000))
+python3 "$BIN/dashboard" --data "$D" --port $PORT --no-open 2>/dev/null & SRV=$!
+i=0; until curl -fs "http://127.0.0.1:$PORT/api/fleet" >"$WORK/fleet.json" 2>/dev/null; do
+  i=$((i+1)); [ $i -gt 40 ] && break; sleep 0.5; done
+python3 - "$WORK/fleet.json" <<'PY' && ok "fleet API reports drift correctly" || bad "drift" "see above"
+import json, sys
+d = json.load(open(sys.argv[1]))
+m = next(x for x in d["machines"] if x["name"] == "fx-laptop")
+assert m["stale"] is True, "2020 scan should be stale"
+assert "ghostty" in m["drift"]["missing"], m["drift"]
+assert "stray" in m["drift"]["untriaged"], m["drift"]
+assert "vlc" in m["drift"]["denied_present"], m["drift"]
+PY
+curl -fs -H 'Host: evil.example:80' "http://127.0.0.1:$PORT/api/fleet" >/dev/null 2>&1 \
+  && bad "host check" "foreign Host header accepted" || ok "rejects foreign Host header (DNS rebinding)"
+curl -fs -X POST -H 'Origin: http://evil.example' "http://127.0.0.1:$PORT/api/pull" >/dev/null 2>&1 \
+  && bad "origin check" "cross-origin POST accepted" || ok "rejects cross-origin POST"
+
+printf '\nstartup actions (dry-run only — tests never change real settings)\n'
+if [ "$(uname)" = Darwin ]; then
+  B="http://127.0.0.1:$PORT"; H="Origin: $B"
+  TOKEN=$(curl -fs "$B/" | sed -n 's/.*fleet-token" content="\([^"]*\)".*/\1/p')
+  [ -n "$TOKEN" ] && [ "$TOKEN" != "__TOKEN__" ] && ok "page is served with a per-run token" || bad "token" "not injected"
+  post() { curl -s -o /dev/null -w '%{http_code}' -X POST "$B/api/startup/action" "$@"; }
+  A='{"action":"disable-agent","target":"x","dry_run":true}'
+  [ "$(post -H "$H" -H 'Content-Type: application/json' -d "$A")" = 403 ] && ok "refuses an action without the token" || bad "no token" "accepted"
+  [ "$(post -H "$H" -H "X-Fleet-Token: $TOKEN" -H 'Content-Type: text/plain' -d "$A")" = 403 ] && ok "refuses a non-JSON content type (form-post CSRF)" || bad "content-type" "accepted"
+  [ "$(post -H 'Origin: http://evil.example' -H "X-Fleet-Token: $TOKEN" -H 'Content-Type: application/json' -d "$A")" = 403 ] && ok "refuses a foreign origin even with the token" || bad "origin" "accepted"
+  R=$(curl -s -X POST "$B/api/startup/action" -H "$H" -H "X-Fleet-Token: $TOKEN" -H 'Content-Type: application/json' -d "$A")
+  has "$R" 'no such user launch agent' && ok "rejects a target that is not a real user launch agent" || bad "bad target" "$R"
+  R=$(curl -s -X POST "$B/api/startup/action" -H "$H" -H "X-Fleet-Token: $TOKEN" -H 'Content-Type: application/json' -d '{"action":"rm -rf","target":"/"}')
+  has "$R" 'unknown action' && ok "rejects an action outside the fixed set" || bad "bad action" "$R"
+  "$BIN/startup" disable-agent 'a;b' --dry-run >/dev/null 2>&1 && bad "label validation" "accepted" || ok "CLI rejects a malformed label"
+else
+  printf '  skip (not macOS)\n'
+fi
+
+printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

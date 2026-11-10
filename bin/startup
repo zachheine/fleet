@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""startup — list and manage what launches at login on THIS Mac.
+
+  bin/startup list [--json]
+  bin/startup disable-agent LABEL     stop a ~/Library/LaunchAgents job and keep it off
+  bin/startup enable-agent  LABEL     let it run again (starts at next login)
+  bin/startup remove-login-item NAME  remove an entry from System Settings > Login Items
+  bin/startup ... --dry-run           print the exact commands, run nothing
+
+Only a fixed set of actions exists, and every target is checked against what is
+actually present before anything runs — a name that is not in the listing is
+refused, so no caller can smuggle arbitrary shell through here. It touches
+this user's items only: no sudo, no /Library, no Apple-owned jobs.
+
+Not covered: items under "Allow in the Background" (SMAppService). macOS only
+reveals those through `sudo sfltool dumpbtm`, which this tool will not run.
+"""
+import argparse, json, os, plistlib, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+UID = os.getuid()
+AGENT_DIR = os.path.join(HOME, "Library", "LaunchAgents")
+LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def run(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+
+
+def login_items():
+    """(items, error). error is set if macOS denied or timed out — never raises."""
+    js = ('JSON.stringify(Application("System Events").loginItems()'
+          '.map(i=>({name:i.name(),path:i.path(),hidden:i.hidden()})))')
+    rc, out, err = run(["osascript", "-l", "JavaScript", "-e", js], 20)
+    if rc != 0:
+        return [], (err.strip().splitlines() or ["osascript failed"])[-1]
+    try:
+        items = json.loads(out)
+    except ValueError:
+        return [], "unreadable response from System Events"
+    for i in items:
+        i["path"] = i["path"].replace(HOME, "~")
+    return items, None
+
+
+def disabled_labels():
+    rc, out, _ = run(["launchctl", "print-disabled", "gui/%d" % UID])
+    return {m.group(1) for m in re.finditer(r'"([^"]+)"\s*=>\s*(?:true|disabled)', out)}
+
+
+def loaded_labels():
+    rc, out, _ = run(["launchctl", "list"])
+    return {l.split("\t")[-1] for l in out.splitlines()[1:] if l.strip()}
+
+
+def agents():
+    if not os.path.isdir(AGENT_DIR):
+        return []
+    off, on = disabled_labels(), loaded_labels()
+    result = []
+    for f in sorted(os.listdir(AGENT_DIR)):
+        if not f.endswith(".plist"):
+            continue
+        label = f[:-6]
+        try:
+            with open(os.path.join(AGENT_DIR, f), "rb") as fh:
+                label = plistlib.load(fh).get("Label", label)
+        except Exception:
+            pass
+        result.append({"label": label, "file": f,
+                       "enabled": label not in off, "running": label in on})
+    return result
+
+
+def listing():
+    items, err = login_items()
+    return {"login_items": items, "login_items_error": err, "launch_agents": agents()}
+
+
+def plan_action(action, target):
+    """-> list of argv commands, or raises ValueError. Validates target against reality."""
+    if action in ("disable-agent", "enable-agent"):
+        if not LABEL_RE.match(target or ""):
+            raise ValueError("invalid label")
+        known = {a["label"]: a for a in agents()}
+        if target not in known:
+            raise ValueError("no such user launch agent: %s" % target)
+        svc = "gui/%d/%s" % (UID, target)
+        if action == "disable-agent":
+            return [["launchctl", "disable", svc], ["launchctl", "bootout", svc]]
+        return [["launchctl", "enable", svc]]
+    if action == "remove-login-item":
+        items, err = login_items()
+        if err:
+            raise ValueError("cannot read login items: %s" % err)
+        if target not in {i["name"] for i in items}:
+            raise ValueError("no such login item: %s" % target)
+        js = ('function run(argv){Application("System Events").loginItems.byName(argv[0]).delete();}')
+        return [["osascript", "-l", "JavaScript", "-e", js, target]]
+    raise ValueError("unknown action: %s" % action)
+
+
+def perform(action, target, dry_run=False):
+    cmds = plan_action(action, target)
+    shown = [("System Events: delete login item \"%s\"" % c[-1]) if c[0] == "osascript" else " ".join(c)
+             for c in cmds]
+    if dry_run:
+        return {"ok": True, "dry_run": True, "commands": shown, "output": ""}
+    out = []
+    ok = True
+    for c in cmds:
+        rc, so, se = run(c)
+        out.append((so + se).strip())
+        # bootout fails with "no such process" when the job is not running — that is fine.
+        if rc != 0 and not (c[1] == "bootout"):
+            ok = False
+            break
+    return {"ok": ok, "dry_run": False, "commands": shown, "output": "\n".join(o for o in out if o)}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", choices=["list", "disable-agent", "enable-agent", "remove-login-item"])
+    ap.add_argument("target", nargs="?")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    if sys.platform != "darwin":
+        sys.exit("startup: macOS only")
+
+    if a.action == "list":
+        d = listing()
+        if a.json:
+            print(json.dumps(d, indent=2))
+            return 0
+        print("Login items:" + ("   (%s)" % d["login_items_error"] if d["login_items_error"] else ""))
+        for i in d["login_items"]:
+            print("  %-28s %s" % (i["name"], i["path"]))
+        print("User launch agents:")
+        for g in d["launch_agents"]:
+            print("  %-8s %-8s %s" % ("enabled" if g["enabled"] else "DISABLED",
+                                      "running" if g["running"] else "", g["label"]))
+        return 0
+
+    if not a.target:
+        ap.error("%s needs a target" % a.action)
+    try:
+        r = perform(a.action, a.target, a.dry_run)
+    except ValueError as e:
+        sys.exit("startup: %s" % e)
+    for c in r["commands"]:
+        print(("would run: " if r["dry_run"] else "ran: ") + c)
+    if r["output"]:
+        print(r["output"])
+    return 0 if r["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

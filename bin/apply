@@ -1,0 +1,44 @@
+#!/bin/sh
+# apply — converge this Mac to its plan. Installs what is missing; never removes.
+#
+# Usage: bin/apply [--data DIR] [--machine NAME] [--dry-run] [--yes]
+#   --dry-run   show the plan and what `brew bundle` would install; change nothing
+#   --yes       do not ask for confirmation
+#
+# Currently applies Brewfile layers only. defaults.sh and dotfiles are reported
+# by `plan` but not yet applied.
+
+set -u
+SELF=$(cd "$(dirname "$0")" && pwd)
+. "$SELF/../lib/common.sh"
+
+DRY=0; YES=0; PASS=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1; shift ;;
+    --yes)     YES=1; shift ;;
+    --data|--machine) PASS="$PASS $1 $2"; shift 2 ;;
+    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;;
+    *) die "apply: unknown option $1" ;;
+  esac
+done
+
+command -v brew >/dev/null 2>&1 || die "Homebrew not found (run bin/bootstrap)"
+PLAN=$(mktemp "${TMPDIR:-/tmp}/fleet-plan.XXXXXX") || exit 1
+trap 'rm -f "$PLAN"' EXIT INT TERM
+
+# shellcheck disable=SC2086
+"$SELF/plan" $PASS > "$PLAN" || exit 1
+cat "$PLAN"
+echo
+if [ "$DRY" -eq 1 ]; then
+  note "dry run — missing entries (brew bundle check):"
+  brew bundle check --file="$PLAN" --verbose || true
+  exit 0
+fi
+if [ "$YES" -ne 1 ]; then
+  printf 'Install everything above that is missing? [y/N] '
+  read -r ans </dev/tty || ans=n
+  case "$ans" in y|Y|yes) ;; *) die "aborted — nothing changed" ;; esac
+fi
+brew bundle --file="$PLAN"

@@ -1,0 +1,40 @@
+#!/bin/sh
+# register — adopt this Mac into the data repo: writes machines/NAME/machine.toml
+# keyed by hardware UUID. Does not commit; review and commit it yourself.
+#
+# Usage: bin/register NAME [--profile PROFILE] [--data DIR] [--notes TEXT]
+#   NAME   what you call this machine (not the hostname — hostnames do not
+#          survive a reinstall and often contain your name)
+
+set -u
+SELF=$(cd "$(dirname "$0")" && pwd)
+. "$SELF/../lib/common.sh"
+
+NAME=""; PROFILE=""; NOTES=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
+    --data)    FLEET_DATA="$2"; shift 2 ;;
+    --notes)   NOTES="$2"; shift 2 ;;
+    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;;
+    -*) die "register: unknown option $1" ;;
+    *)  NAME="$1"; shift ;;
+  esac
+done
+[ -n "$NAME" ] || die "usage: register NAME [--profile PROFILE]"
+case "$NAME" in *[!a-z0-9-]*|-*) die "NAME must be lowercase letters, digits and dashes" ;; esac
+[ -d "$FLEET_DATA/machines" ] || die "no data repo at $FLEET_DATA"
+
+UUID=$(hw_uuid); [ -n "$UUID" ] || die "cannot read hardware UUID (not a Mac?)"
+if EXIST=$(find_machine_dir "$FLEET_DATA" "$UUID"); then
+  die "already registered as $(basename "$EXIST") — a reinstall re-adopts, edit that file instead"
+fi
+[ -e "$FLEET_DATA/machines/$NAME" ] && die "machines/$NAME already exists"
+
+mkdir -p "$FLEET_DATA/machines/$NAME"
+{
+  echo "uuid    = \"$UUID\""
+  [ -n "$PROFILE" ] && echo "profile = \"$PROFILE\""
+  [ -n "$NOTES" ]   && echo "notes   = \"$NOTES\""
+} > "$FLEET_DATA/machines/$NAME/machine.toml"
+note "wrote $FLEET_DATA/machines/$NAME/machine.toml — review and commit it"

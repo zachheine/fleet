@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fleet</title>
+<meta name="fleet-token" content="__TOKEN__">
+<style>
+  :root {
+    --bg:#f6f6f4; --panel:#fff; --ink:#1d1d1f; --muted:#6e6e73; --line:#e3e3e0;
+    --ok:#1a7f4b; --warn:#b26a00; --bad:#c62828; --accent:#2557d6; --chip:#efefec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161618; --panel:#212124; --ink:#f2f2f3; --muted:#a0a0a6; --line:#333337;
+            --ok:#4cc38a; --warn:#e2a03f; --bad:#ef6b6b; --accent:#7aa2ff; --chip:#2c2c30; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+  header { display:flex; align-items:center; gap:12px; padding:16px 24px; border-bottom:1px solid var(--line);
+           flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; letter-spacing:-.01em; }
+  header .sub { color:var(--muted); font-size:12px; flex:1; min-width:140px; }
+  button { font:inherit; color:var(--ink); background:var(--panel); border:1px solid var(--line);
+           border-radius:8px; padding:6px 12px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  main { padding:24px; max-width:1100px; margin:0 auto; }
+  .summary { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:20px; }
+  .stat { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px 16px; min-width:120px; }
+  .stat b { display:block; font-size:22px; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--muted); font-size:12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:14px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; cursor:pointer;
+          text-align:left; width:100%; }
+  .card:hover { border-color:var(--accent); }
+  .card h2 { margin:0 0 2px; font-size:16px; display:flex; align-items:center; gap:8px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); flex:none; }
+  .dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); } .dot.bad { background:var(--bad); }
+  .meta { color:var(--muted); font-size:12px; margin-bottom:10px; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { background:var(--chip); border-radius:999px; padding:2px 9px; font-size:12px; }
+  .chip.warn { color:var(--warn); } .chip.bad { color:var(--bad); } .chip.ok { color:var(--ok); }
+  .back { margin-bottom:16px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  section h3 { margin:0 0 10px; font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); }
+  .kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; }
+  .kv dt { color:var(--muted); } .kv dd { margin:0; word-break:break-all; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); font-size:13px; }
+  th { color:var(--muted); font-weight:500; }
+  .mono { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  .banner { background:var(--panel); border:1px solid var(--warn); border-radius:12px; padding:12px 16px; margin-bottom:16px; }
+  .empty { color:var(--muted); }
+  .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }
+  @media (max-width:520px) { header, main { padding:12px 16px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>fleet</h1>
+  <div class="sub" id="sub">loading…</div>
+  <button id="pull" title="git pull --ff-only in the data repo">Pull data repo</button>
+  <button id="refresh">Rescan this Mac</button>
+</header>
+<main id="main"></main>
+
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const c of kids.flat()) if (c != null) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+}
+const chip = (text, cls) => h("span", {class: "chip " + (cls || "")}, text);
+let DATA = null, SELECTED = null;
+const TOKEN = document.querySelector('meta[name="fleet-token"]').content;
+async function post(url, body) {
+  const r = await fetch(url, {method: "POST", body: JSON.stringify(body),
+    headers: {"Content-Type": "application/json", "X-Fleet-Token": TOKEN}});
+  try { return await r.json(); } catch (e) { return {ok: false, output: "HTTP " + r.status, commands: []}; }
+}
+
+// Every change is previewed (dry run) and confirmed with the exact commands first.
+async function act(action, target, after) {
+  const pre = await post("/api/startup/action", {action, target, dry_run: true});
+  if (!pre.ok) { alert("Refused: " + pre.output); return; }
+  if (!confirm("This will run on THIS Mac:\n\n" + pre.commands.join("\n") + "\n\nContinue?")) return;
+  const res = await post("/api/startup/action", {action, target});
+  if (!res.ok) alert("Failed: " + (res.output || "unknown error"));
+  after();
+}
+
+function startupSection(m) {
+  const sec = h("section", {}, h("h3", {}, "Startup items"));
+  const body = h("div", {}, h("span", {class: "empty"}, "loading…"));
+  sec.append(body);
+  if (!m.is_this_mac) {
+    // Another machine: show what its last scan recorded; it can only be changed from that Mac.
+    const li = m.inventory && m.inventory.login_items;
+    body.replaceChildren(
+      li && li.items ? listBlock("Login items (from last scan)", li.items.map((i) => i.name))
+                     : h("span", {class: "empty"}, "Not recorded. Scan with --login-items to include them."),
+      h("p", {class: "empty"}, "Startup items can only be changed from the Mac itself."));
+    return sec;
+  }
+  const refresh = async () => {
+    const d = await (await fetch("/api/startup")).json();
+    if (d.error) { body.replaceChildren(h("span", {class: "empty"}, d.error)); return; }
+    const row = (label, sub, state, btn) => h("tr", {}, h("td", {}, label, sub ? h("div", {class: "meta mono"}, sub) : null),
+      h("td", {}, state), h("td", {}, btn));
+    const li = d.login_items.map((i) => row(i.name, i.path, "login item",
+      h("button", {onclick: () => act("remove-login-item", i.name, refresh)}, "Remove")));
+    const ag = d.launch_agents.map((g) => row(g.label, null, g.enabled ? (g.running ? "enabled · running" : "enabled") : "disabled",
+      g.enabled ? h("button", {onclick: () => act("disable-agent", g.label, refresh)}, "Disable")
+                : h("button", {onclick: () => act("enable-agent", g.label, refresh)}, "Enable")));
+    body.replaceChildren(...[
+      d.login_items_error ? h("p", {class: "empty"}, "Login items unavailable: " + d.login_items_error) : null,
+      h("table", {}, h("thead", {}, h("tr", {}, ["Item", "State", ""].map((t) => h("th", {}, t)))), h("tbody", {}, li, ag)),
+      h("p", {class: "empty"}, "Your user's items only. Items under “Allow in the Background” are not listed — macOS needs admin rights to read them.")].filter(Boolean));
+  };
+  refresh();
+  return sec;
+}
+
+function health(m) {
+  if (!m.inventory) return ["bad", "never scanned"];
+  if (m.plan_error) return ["warn", "plan error"];
+  const d = m.drift;
+  if (m.stale) return ["warn", "scan is " + m.age_days + " days old"];
+  if (d.resolved && d.missing.length) return ["warn", d.missing.length + " missing"];
+  if (d.untriaged.length) return ["warn", d.untriaged.length + " untriaged"];
+  return ["ok", "converged"];
+}
+function ago(m) {
+  if (m.source === "live") return "live scan";
+  if (m.age_days == null) return "no scan";
+  return m.age_days === 0 ? "scanned today" : "scanned " + m.age_days + "d ago";
+}
+
+function card(m) {
+  const [cls, label] = health(m);
+  const hw = m.hardware || {};
+  const inv = m.inventory;
+  const b = h("button", {class: "card", onclick: () => { SELECTED = m.name; render(); }},
+    h("h2", {}, h("span", {class: "dot " + cls}), m.name, m.is_this_mac ? chip("this Mac", "ok") : null),
+    h("div", {class: "meta"}, [hw.chip, hw.memory_gb ? hw.memory_gb + " GB" : null, hw.macos ? "macOS " + hw.macos : null].filter(Boolean).join(" · ") || "no inventory yet"),
+    h("div", {class: "chips"},
+      chip(label, cls),
+      m.profile ? chip("profile: " + m.profile) : chip("no profile", "warn"),
+      chip(ago(m)),
+      inv ? chip((inv.apps || []).length + " apps") : null));
+  return b;
+}
+
+function overview() {
+  const ms = DATA.machines;
+  const attention = ms.filter((m) => health(m)[0] !== "ok").length;
+  const frag = h("div", {});
+  const un = DATA.unregistered_this_mac;
+  if (un) {
+    frag.append(h("div", {class: "banner"},
+      h("b", {}, "This Mac is not in the fleet yet. "),
+      "Adopt it, then commit the new file in the data repo: ",
+      h("span", {class: "mono"}, "bin/register NAME --profile PROFILE"),
+      h("div", {class: "meta"}, [un.hardware.chip, un.hardware.macos && "macOS " + un.hardware.macos,
+        (un.inventory.apps || []).length + " apps", un.drift.untriaged.length + " packages untriaged"].filter(Boolean).join(" · "))));
+  }
+  frag.append(h("div", {class: "summary"},
+    h("div", {class: "stat"}, h("b", {}, ms.length), h("span", {}, "machines")),
+    h("div", {class: "stat"}, h("b", {}, attention), h("span", {}, "need attention")),
+    h("div", {class: "stat"}, h("b", {}, ms.filter((m) => m.stale).length), h("span", {}, "stale scans"))));
+  frag.append(ms.length ? h("div", {class: "grid"}, ms.map(card))
+                        : h("p", {class: "empty"}, "No machines registered in the data repo yet."));
+  return frag;
+}
+
+function listBlock(title, items, cls) {
+  return h("div", {}, h("h3", {}, title + " (" + items.length + ")"),
+    items.length ? h("div", {class: "chips"}, items.map((i) => chip(i, cls))) : h("span", {class: "empty"}, "none"));
+}
+
+function detail(m) {
+  const hw = m.hardware || {}, inv = m.inventory, d = m.drift;
+  const [cls, label] = health(m);
+  const frag = h("div", {},
+    h("button", {class: "back", onclick: () => { SELECTED = null; render(); }}, "← All machines"),
+    h("h2", {style: "margin:0 0 4px"}, m.name, " ", chip(label, cls)));
+  frag.append(h("div", {class: "meta"}, ago(m) + (m.scanned_at ? " · " + m.scanned_at : "")));
+  if (m.plan_error) frag.append(h("div", {class: "banner"}, "Cannot resolve plan: " + m.plan_error));
+  if (!inv) { frag.append(h("p", {class: "empty"}, "No inventory yet. On that machine run: bin/scan --write --commit --push")); return frag; }
+
+  frag.append(h("section", {}, h("h3", {}, "Machine"), h("dl", {class: "kv"},
+    ...[["Model", hw.model], ["Chip", hw.chip], ["Memory", hw.memory_gb && hw.memory_gb + " GB"],
+        ["macOS", hw.macos && hw.macos + " (" + hw.macos_build + ")"],
+        ["Disk", hw.disk_total_gb && hw.disk_free_gb + " GB free of " + hw.disk_total_gb + " GB"],
+        ["Profile", m.profile || "—"], ["UUID", m.uuid], ["Notes", m.notes || "—"]]
+      .filter((r) => r[1]).flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]))));
+
+  frag.append(h("section", {}, h("h3", {}, "Drift — plan vs. what is installed"),
+    d.resolved ? null : h("p", {class: "empty"}, "No profile yet, so nothing is promoted: every non-denied package counts as untriaged."),
+    h("div", {class: "cols"},
+      d.resolved ? listBlock("Missing (planned, not installed)", d.missing, d.missing.length ? "warn" : "") : null,
+      listBlock("Untriaged (installed, not in any layer)", d.untriaged, d.untriaged.length ? "warn" : ""),
+      listBlock("Denied but present", d.denied_present, d.denied_present.length ? "bad" : ""))));
+
+  const apps = inv.apps || [];
+  const sources = ["all", ...new Set(apps.map((a) => a.source))];
+  const tbody = h("tbody", {});
+  const fill = (src) => {
+    tbody.replaceChildren(...apps.filter((a) => src === "all" || a.source === src).map((a) =>
+      h("tr", {}, h("td", {}, a.name), h("td", {}, a.source), h("td", {class: "mono"}, a.version || ""),
+        h("td", {}, a.last_used || "—"))));
+  };
+  const sel = h("select", {onchange: (e) => fill(e.target.value)}, sources.map((s) => h("option", {value: s}, s)));
+  fill("all");
+  frag.append(h("section", {}, h("h3", {}, "Apps (" + apps.length + ")"), h("div", {style: "margin-bottom:8px"}, "Source: ", sel),
+    h("table", {}, h("thead", {}, h("tr", {}, ["App", "Source", "Version", "Last used"].map((t) => h("th", {}, t)))), tbody)));
+
+  const hb = inv.homebrew || {}, t = inv.tools || {};
+  frag.append(h("section", {}, h("h3", {}, "Packages"), h("div", {class: "cols"},
+    listBlock("Homebrew formulae", hb.leaves || []), listBlock("Homebrew casks", hb.casks || []),
+    listBlock("Taps", hb.taps || []), listBlock("Mac App Store", (inv.mas || []).map((x) => x.name)),
+    listBlock("npm globals", t.npm_globals || []), listBlock("pipx", t.pipx || []),
+    listBlock("cargo", t.cargo || []), listBlock("go", t.go || []),
+    listBlock("Version managers", inv.version_managers || []))));
+
+  frag.append(startupSection(m));
+  frag.append(h("section", {}, h("h3", {}, "Shell & Dock"), h("div", {class: "cols"},
+    listBlock("Dock", inv.dock || []), listBlock("Dotfiles present", inv.dotfiles_present || []))));
+  return frag;
+}
+
+function render() {
+  if (!DATA) return;
+  $("#sub").textContent = "data: " + DATA.data_repo + " · updated " + DATA.generated_at;
+  const m = SELECTED && DATA.machines.find((x) => x.name === SELECTED);
+  $("#main").replaceChildren(m ? detail(m) : overview());
+}
+
+async function load(refresh) {
+  $("#refresh").disabled = true;
+  try {
+    const r = await fetch("/api/fleet" + (refresh ? "?refresh=1" : ""));
+    DATA = await r.json();
+    render();
+  } catch (e) {
+    $("#sub").textContent = "cannot reach the dashboard server";
+  }
+  $("#refresh").disabled = false;
+}
+$("#refresh").addEventListener("click", () => load(true));
+$("#pull").addEventListener("click", async () => {
+  $("#pull").disabled = true;
+  const j = await post("/api/pull", {});
+  $("#sub").textContent = j.ok ? "pulled: " + (j.output.split("\n")[0] || "ok") : "pull failed: " + j.output;
+  $("#pull").disabled = false;
+  if (j.ok) load(false);
+});
+load(false);
+</script>
+</body>
+</html>

@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""scan — inventory this Mac. Read-only; writes only where you tell it to.
+
+Records what is installed and how it got there, never who owns it: no hostname,
+computer name, account name, email, or file contents. Paths are written as ~/...
+
+Usage:
+  bin/scan                         print inventory JSON to stdout
+  bin/scan --write [--data DIR]    write machines/<name>/inventory.json in the
+                                   data repo (this Mac must be registered)
+  bin/scan --write --commit        ...and commit it locally
+  bin/scan --write --commit --push ...and push it (your call, never implicit)
+  bin/scan --login-items           also record login items (opt-in: macOS may show
+                                   a one-time "control System Events" prompt)
+
+Requires python3 (ships with the Xcode Command Line Tools). Stdlib only.
+"""
+import argparse, datetime, json, os, plistlib, re, shutil, subprocess, sys
+
+SCHEMA = 1
+HOME = os.path.expanduser("~")
+
+
+def run(cmd, timeout=60):
+    """stdout of cmd, or '' on any failure. Never raises, never prompts."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        return p.stdout if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def lines(s):
+    return [l.strip() for l in s.splitlines() if l.strip()]
+
+
+def tilde(p):
+    return "~" + p[len(HOME):] if p.startswith(HOME) else p
+
+
+def find_brew():
+    for b in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
+        if os.path.exists(b):
+            return b
+    return shutil.which("brew")
+
+
+# ---------- sections ----------
+
+def hardware():
+    uuid = ""
+    m = re.search(r'"IOPlatformUUID" = "([^"]+)"',
+                  run(["ioreg", "-d2", "-c", "IOPlatformExpertDevice"]))
+    if m:
+        uuid = m.group(1)
+    du = shutil.disk_usage("/")
+    gb = lambda n: round(n / 1e9, 1)
+    return {
+        "uuid": uuid,
+        "model": run(["sysctl", "-n", "hw.model"]).strip(),
+        "chip": run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip(),
+        "arch": os.uname().machine,
+        "memory_gb": round(int(run(["sysctl", "-n", "hw.memsize"]).strip() or 0) / 2**30),
+        "macos": run(["sw_vers", "-productVersion"]).strip(),
+        "macos_build": run(["sw_vers", "-buildVersion"]).strip(),
+        "disk_total_gb": gb(du.total),
+        "disk_free_gb": gb(du.free),
+        "laptop": "MacBook" in run(["system_profiler", "SPHardwareDataType"], 30),
+    }
+
+
+def homebrew(brew):
+    if not brew:
+        return {"present": False, "leaves": [], "casks": [], "taps": [], "cask_apps": {}}
+    leaves = lines(run([brew, "leaves"]))
+    casks = lines(run([brew, "list", "--cask"]))
+    taps = lines(run([brew, "tap"]))
+    cask_apps = {}  # app bundle name -> cask token
+    if casks:
+        try:
+            info = json.loads(run([brew, "info", "--cask", "--json=v2"] + casks, 120) or "{}")
+            for c in info.get("casks", []):
+                for art in c.get("artifacts", []):
+                    if isinstance(art, dict):
+                        for a in art.get("app", []) or []:
+                            if isinstance(a, str):
+                                cask_apps[a] = c["token"]
+        except (ValueError, KeyError):
+            pass
+    return {"present": True, "leaves": leaves, "casks": casks, "taps": taps,
+            "cask_apps": cask_apps}
+
+
+def mas_list():
+    mas = shutil.which("mas")
+    out = []
+    if mas:
+        for l in lines(run([mas, "list"])):
+            m = re.match(r"(\d+)\s+(.*?)\s+\(([^)]*)\)$", l)
+            if m:
+                out.append({"id": int(m.group(1)), "name": m.group(2), "version": m.group(3)})
+    return out
+
+
+def last_used(path):
+    out = run(["mdls", "-raw", "-name", "kMDItemLastUsedDate", path], 10).strip()
+    return out[:10] if re.match(r"\d{4}-\d\d-\d\d", out) else None
+
+
+def apps(cask_apps):
+    found = []
+    for base in ("/Applications", os.path.join(HOME, "Applications")):
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            p = os.path.join(base, name)
+            if name.endswith(".app"):
+                found.append(p)
+            elif os.path.isdir(p) and not name.startswith("."):   # e.g. /Applications/Utilities
+                found += [os.path.join(p, n) for n in sorted(os.listdir(p)) if n.endswith(".app")]
+    result = []
+    for p in found:
+        info = {}
+        try:
+            with open(os.path.join(p, "Contents", "Info.plist"), "rb") as f:
+                info = plistlib.load(f)
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            pass
+        bid = info.get("CFBundleIdentifier", "")
+        fname = os.path.basename(p)
+        if os.path.isdir(os.path.join(p, "Contents", "_MASReceipt")):
+            src = "mas"
+        elif fname in cask_apps:
+            src = "cask"
+        elif bid.startswith("com.apple.") or p.startswith("/System"):
+            src = "apple"
+        else:
+            src = "manual"
+        result.append({
+            "name": fname[:-4],
+            "bundle_id": bid,
+            "version": info.get("CFBundleShortVersionString", ""),
+            "source": src,
+            "cask": cask_apps.get(fname),
+            "last_used": last_used(p),
+            "location": tilde(os.path.dirname(p)),
+        })
+    return result
+
+
+def language_tools():
+    out = {"npm_globals": [], "pipx": [], "cargo": [], "go": []}
+    if shutil.which("npm"):
+        try:
+            d = json.loads(run(["npm", "ls", "-g", "--depth=0", "--json"], 30) or "{}")
+            out["npm_globals"] = sorted(k for k in d.get("dependencies", {}) if k != "npm")
+        except ValueError:
+            pass
+    if shutil.which("pipx"):
+        out["pipx"] = sorted(l.split()[0] for l in lines(run(["pipx", "list", "--short"])))
+    for key, d in (("cargo", "~/.cargo/bin"), ("go", "~/go/bin")):
+        d = os.path.expanduser(d)
+        if os.path.isdir(d):
+            out[key] = sorted(os.listdir(d))
+    return out
+
+
+def version_managers(brew_leaves):
+    names = ["asdf", "mise", "nvm", "fnm", "pyenv", "rbenv", "rustup", "volta", "sdkman"]
+    found = [n for n in names
+             if n in brew_leaves or os.path.exists(os.path.join(HOME, "." + n))]
+    return sorted(set(found))
+
+
+def launch_agents():
+    d = os.path.join(HOME, "Library", "LaunchAgents")
+    return sorted(f[:-6] for f in os.listdir(d) if f.endswith(".plist")) if os.path.isdir(d) else []
+
+
+def dock():
+    raw = run(["defaults", "export", "com.apple.dock", "-"])
+    if not raw:
+        return []
+    try:
+        d = plistlib.loads(raw.encode())
+    except Exception:
+        return []
+    names = []
+    for item in d.get("persistent-apps", []):
+        n = item.get("tile-data", {}).get("file-label")
+        if n:
+            names.append(n)
+    return names
+
+
+def dotfiles():
+    """Which well-known dotfiles exist. Names only — never contents."""
+    cands = [".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".gitconfig", ".vimrc",
+             ".tmux.conf", ".ssh/config", ".config/starship.toml", ".config/nvim",
+             ".config/git", ".config/gh"]
+    return [c for c in cands if os.path.exists(os.path.join(HOME, c))]
+
+
+def login_items():
+    """Opt-in (--login-items): the first read can trigger a macOS Automation prompt."""
+    p = run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "startup"), "list", "--json"], 40)
+    try:
+        d = json.loads(p)
+    except ValueError:
+        return None
+    return {"items": d.get("login_items", []), "error": d.get("login_items_error")}
+
+
+def scan(with_login_items=False):
+    brew = find_brew()
+    hb = homebrew(brew)
+    cask_apps = hb.pop("cask_apps")
+    return {
+        "schema": SCHEMA,
+        "scanned_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "hardware": hardware(),
+        "homebrew": hb,
+        "mas": mas_list(),
+        "apps": apps(cask_apps),
+        "tools": language_tools(),
+        "version_managers": version_managers(hb["leaves"]),
+        "shell": os.path.basename(os.environ.get("SHELL", "")),
+        "dotfiles_present": dotfiles(),
+        "launch_agents": launch_agents(),
+        "dock": dock(),
+        **({"login_items": login_items()} if with_login_items else {}),
+    }
+
+
+# ---------- data repo writing ----------
+
+def toml_get(path, key):
+    try:
+        with open(path) as f:
+            for l in f:
+                m = re.match(r'\s*%s\s*=\s*"([^"]*)"' % re.escape(key), l)
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def find_machine_dir(data, uuid):
+    mdir = os.path.join(data, "machines")
+    if not os.path.isdir(mdir) or not uuid:
+        return None
+    for n in sorted(os.listdir(mdir)):
+        if toml_get(os.path.join(mdir, n, "machine.toml"), "uuid") == uuid:
+            return os.path.join(mdir, n)
+    return None
+
+
+def git(data, *args):
+    return subprocess.run(["git", "-C", data] + list(args))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Inventory this Mac.")
+    ap.add_argument("--data", default=os.environ.get(
+        "FLEET_DATA", os.path.join(os.environ.get("FLEET_HOME", HOME + "/.fleet"), "data")))
+    ap.add_argument("--login-items", action="store_true",
+                    help="also record login items (macOS may ask to let this app control System Events)")
+    ap.add_argument("--write", action="store_true", help="write into the data repo")
+    ap.add_argument("--commit", action="store_true", help="with --write: git commit locally")
+    ap.add_argument("--push", action="store_true", help="with --commit: git push")
+    a = ap.parse_args()
+    if (a.commit and not a.write) or (a.push and not a.commit):
+        ap.error("--commit needs --write, and --push needs --commit")
+
+    inv = scan(a.login_items)
+    text = json.dumps(inv, indent=2, sort_keys=False) + "\n"
+    if not a.write:
+        sys.stdout.write(text)
+        return 0
+
+    mdir = find_machine_dir(a.data, inv["hardware"]["uuid"])
+    if not mdir:
+        sys.exit("scan: this Mac (%s) is not registered in %s\n"
+                 "      run: bin/register NAME --profile PROFILE" % (inv["hardware"]["uuid"], a.data))
+    dest = os.path.join(mdir, "inventory.json")
+    with open(dest, "w") as f:
+        f.write(text)
+    print("scan: wrote %s" % dest, file=sys.stderr)
+    if a.commit:
+        name = os.path.basename(mdir)
+        git(a.data, "add", dest)
+        if git(a.data, "commit", "-q", "-m", "scan: %s" % name, "--", dest).returncode == 0:
+            print("scan: committed", file=sys.stderr)
+        if a.push:
+            return git(a.data, "push").returncode
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

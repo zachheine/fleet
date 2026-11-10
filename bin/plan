@@ -1,0 +1,85 @@
+#!/bin/sh
+# plan — resolve a machine's layers into one Brewfile and print it.
+#
+# Read-only. Prints the merged Brewfile on stdout; diagnostics go to stderr.
+#
+# Resolution (docs/data-repo.md):
+#   base role -> profile roles (in order) -> profile additions -> machine overrides
+# deny.txt wins over everything: a denied entry is dropped and shown as a comment.
+#
+# Usage: bin/plan [--data DIR] [--machine NAME]
+#   --data DIR      data repo directory         (default: $FLEET_DATA or ~/.fleet/data)
+#   --machine NAME  machine dir name; default is looked up by this Mac's hardware UUID
+#   -h, --help      this message
+
+set -u
+SELF=$(cd "$(dirname "$0")" && pwd)
+. "$SELF/../lib/common.sh"
+
+MACHINE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --data)    FLEET_DATA="$2"; shift 2 ;;
+    --machine) MACHINE="$2"; shift 2 ;;
+    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;;
+    *) die "plan: unknown option $1" ;;
+  esac
+done
+
+[ -d "$FLEET_DATA" ] || die "no data repo at $FLEET_DATA (run bin/bootstrap, or pass --data)"
+
+if [ -n "$MACHINE" ]; then
+  MDIR="$FLEET_DATA/machines/$MACHINE"
+  [ -d "$MDIR" ] || die "no machine '$MACHINE' in $FLEET_DATA/machines"
+else
+  UUID=$(hw_uuid)
+  [ -n "$UUID" ] || die "cannot read hardware UUID here; pass --machine NAME"
+  MDIR=$(find_machine_dir "$FLEET_DATA" "$UUID") \
+    || die "this Mac ($UUID) is not registered. Run: bin/register NAME --profile PROFILE"
+fi
+
+PROFILE=$(toml_get "$MDIR/machine.toml" profile)
+[ -n "$PROFILE" ] || die "$MDIR/machine.toml has no profile"
+[ -d "$FLEET_DATA/profiles/$PROFILE" ] || die "profile '$PROFILE' not found in $FLEET_DATA/profiles"
+
+ROLES=$(toml_list "$FLEET_DATA/profiles/$PROFILE/profile.toml" roles)
+
+LAYERS=""
+[ -f "$FLEET_DATA/roles/base/Brewfile" ] && LAYERS="$FLEET_DATA/roles/base/Brewfile"
+for r in $ROLES; do
+  [ -d "$FLEET_DATA/roles/$r" ] || die "profile '$PROFILE' names role '$r' which does not exist"
+  [ "$r" = base ] && continue
+  [ -f "$FLEET_DATA/roles/$r/Brewfile" ] && LAYERS="$LAYERS
+$FLEET_DATA/roles/$r/Brewfile"
+done
+[ -f "$FLEET_DATA/profiles/$PROFILE/Brewfile" ] && LAYERS="$LAYERS
+$FLEET_DATA/profiles/$PROFILE/Brewfile"
+[ -f "$MDIR/Brewfile" ] && LAYERS="$LAYERS
+$MDIR/Brewfile"
+
+# Things the data repo asks for that this version cannot apply yet.
+for r in $ROLES; do
+  [ -f "$FLEET_DATA/roles/$r/defaults.sh" ] && warn "roles/$r/defaults.sh exists but is not applied yet"
+  [ -d "$FLEET_DATA/roles/$r/dotfiles" ]   && warn "roles/$r/dotfiles exists but is not linked yet"
+done
+
+echo "# fleet plan  machine=$(basename "$MDIR")  profile=$PROFILE  roles=$(echo $ROLES | tr ' ' ',')"
+DENY="$FLEET_DATA/deny.txt"
+echo "$LAYERS" | sed '/^$/d' | while IFS= read -r f; do
+  echo
+  echo "# --- layer: ${f#$FLEET_DATA/}"
+  cat "$f"
+done | awk -v denyfile="$DENY" '
+  BEGIN {
+    while ((getline l < denyfile) > 0) {
+      sub(/#.*/, "", l); gsub(/^[ \t]+|[ \t]+$/, "", l)
+      if (l != "") deny[l] = 1
+    }
+  }
+  /^[ \t]*(brew|cask|tap|mas|vscode)[ \t]+"/ {
+    name = $0; sub(/^[^"]*"/, "", name); sub(/".*$/, "", name)
+    if (name in deny) { print "# denied: " $0; next }
+    if ($0 in seen) next
+    seen[$0] = 1
+  }
+  { print }'
