@@ -14,10 +14,22 @@ Early. One command works today.
 | | |
 |---|---|
 | **`bin/sweep`** | ✅ find every git repo holding work that exists nowhere else |
+| `rescue` | specified — get that work somewhere safe, prove it arrived, then allow deletion. [Spec](docs/rescue-spec.md) |
 | `scan` | inventory a machine — installed packages, apps, launch agents, usage signals |
 | `triage` | decide what carries forward to the next machine; the anti-rot step |
 | `plan` / `apply` | converge a machine to its profile |
 | `doctor` | drift check, and verify account access rather than grant it |
+
+## Documentation
+
+| | |
+|---|---|
+| [docs/wipe-checklist.md](docs/wipe-checklist.md) | what to do before erasing a Mac, ordered by how badly it hurts to miss |
+| [docs/sweep.md](docs/sweep.md) | using `sweep` |
+| [docs/rescue-spec.md](docs/rescue-spec.md) | design for the tool that acts on sweep's report |
+| [docs/data-repo.md](docs/data-repo.md) | the contract a private data repo follows |
+| [docs/decisions.md](docs/decisions.md) | the design record: what was decided, why, and what was rejected |
+| [docs/roadmap.md](docs/roadmap.md) | what is built, what is next, what is open |
 
 ## sweep
 

@@ -1,4 +1,4 @@
-# The data repo contract  — DRAFT, needs review
+# The data repo contract — draft
 
 `fleet` is a tool with no opinions. What to install, for whom, on which machine
 lives in a **data repo** — private, owned by you or your org, never public.
@@ -24,7 +24,10 @@ profiles/<profile>/        a named composition
 machines/<machine>/
   machine.toml             hardware uuid, profile, overrides
   inventory.json           GENERATED — never hand-edited
+  sweeps/<date>/           output of `sweep` runs, kept as a record
 deny.txt                   never install; stop asking about these
+docs/                      notes, decisions and session records
+scripts/                   one-off helpers, such as seeding a new data repo
 ```
 
 ## Resolution order
@@ -58,8 +61,8 @@ Machines are keyed by **hardware UUID**, not hostname:
 ioreg -d2 -c IOPlatformExpertDevice | awk -F\" '/IOPlatformUUID/{print $(NF-1)}'
 ```
 
-Hostnames change on reinstall — `zrh-office-mini-q6p0-local` is auto-generated
-and would not survive an erase. Keying on the UUID means a machine keeps its
+Hostnames change on reinstall — a name like `office-mini-q6p0-local` is
+auto-generated and would not survive an erase. Keying on the UUID means a machine keeps its
 identity across renames, and a reinstalled machine is deliberately re-adopted
 rather than silently appearing as a new one.
 
