@@ -61,7 +61,7 @@ Machines are keyed by **hardware UUID**, not hostname:
 ioreg -d2 -c IOPlatformExpertDevice | awk -F\" '/IOPlatformUUID/{print $(NF-1)}'
 ```
 
-Hostnames change on reinstall — a name like `office-mini-q6p0-local` is
+Hostnames change on reinstall — a name like `mini-a1b2-local` is
 auto-generated and would not survive an erase. Keying on the UUID means a machine keeps its
 identity across renames, and a reinstalled machine is deliberately re-adopted
 rather than silently appearing as a new one.
